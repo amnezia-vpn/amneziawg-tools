@@ -23,6 +23,14 @@ POST_UP=( )
 PRE_DOWN=( )
 POST_DOWN=( )
 SAVE_CONFIG=0
+MULTI_PEER_KILL_SWITCH=0
+HAVE_MULTI_PEER_KILL_SWITCH=0
+KILL_SWITCH_MARK=""
+KILL_SWITCH_PREF=""
+DEFAULT_RULES=( )
+MAIN_RULES=( )
+DEFAULT_TABLE=""
+PEER_SECTIONS=0
 CONFIG_FILE=""
 PROGRAM="${0##*/}"
 ARGS=( "$@" )
@@ -53,6 +61,7 @@ parse_options() {
 		value="${stripped#*=}"; value="${value##*([[:space:]])}"; value="${value%%*([[:space:]])}"
 		[[ $key == "["* ]] && interface_section=0
 		[[ $key == "[Interface]" ]] && interface_section=1
+		[[ $key == "[Peer]" ]] && ((++PEER_SECTIONS))
 		if [[ $interface_section -eq 1 ]]; then
 			case "$key" in
 			Address) ADDRESSES+=( ${value//,/ } ); continue ;;
@@ -66,6 +75,11 @@ parse_options() {
 			PostUp) POST_UP+=( "$value" ); continue ;;
 			PostDown) POST_DOWN+=( "$value" ); continue ;;
 			SaveConfig) read_bool SAVE_CONFIG "$value"; continue ;;
+			MultiPeerKillSwitch)
+				[[ $HAVE_MULTI_PEER_KILL_SWITCH -eq 0 ]] || die "Duplicate MultiPeerKillSwitch"
+				read_bool MULTI_PEER_KILL_SWITCH "$value"
+				HAVE_MULTI_PEER_KILL_SWITCH=1
+				continue ;;
 			esac
 		fi
 		WG_CONFIG+="$line"$'\n'
@@ -87,7 +101,9 @@ auto_su() {
 
 add_if() {
 	local ret
-	if ! cmd ip link add "$INTERFACE" type amneziawg; then
+	if cmd ip link add "$INTERFACE" type amneziawg; then
+		return 0
+	else
 		ret=$?
 		[[ -e /sys/module/amneziawg ]] || ! command -v "${WG_QUICK_USERSPACE_IMPLEMENTATION:-amneziawg-go}" >/dev/null && exit $ret
 		echo "[!] Missing WireGuard (Amnezia VPN) kernel module. Falling back to slow userspace implementation." >&2
@@ -96,21 +112,15 @@ add_if() {
 }
 
 del_if() {
-	local table
-	[[ $HAVE_SET_DNS -eq 0 ]] || unset_dns
-	[[ $HAVE_SET_FIREWALL -eq 0 ]] || remove_firewall
+	local table proto pref _
 	if [[ -z $TABLE || $TABLE == auto ]] && get_fwmark table && [[ $(awg show "$INTERFACE" allowed-ips) =~ /0(\ |$'\n'|$) ]]; then
-		while [[ $(ip -4 rule show 2>/dev/null) == *"lookup $table"* ]]; do
-			cmd ip -4 rule delete table $table
-		done
-		while [[ $(ip -4 rule show 2>/dev/null) == *"from all lookup main suppress_prefixlength 0"* ]]; do
-			cmd ip -4 rule delete table main suppress_prefixlength 0
-		done
-		while [[ $(ip -6 rule show 2>/dev/null) == *"lookup $table"* ]]; do
-			cmd ip -6 rule delete table $table
-		done
-		while [[ $(ip -6 rule show 2>/dev/null) == *"from all lookup main suppress_prefixlength 0"* ]]; do
-			cmd ip -6 rule delete table main suppress_prefixlength 0
+		for proto in -4 -6; do
+			# add_default installs the main rule immediately before its lookup.
+			read -r pref _ < <(ip "$proto" rule show not fwmark "$table" table "$table") || continue
+			pref="${pref%:}"
+			[[ $pref =~ ^[1-9][0-9]*$ ]] || die "Cannot determine rule priority"
+			cmd ip "$proto" rule delete pref "$pref" not fwmark "$table" table "$table"
+			cmd ip "$proto" rule delete pref "$((pref - 1))" table main suppress_prefixlength 0
 		done
 	fi
 	cmd ip link delete dev "$INTERFACE"
@@ -208,20 +218,162 @@ remove_firewall() {
 	fi
 }
 
+# Reserve the same mark that add_default uses for the two policy routes.
+ensure_fwmark() {
+	local chosen
+	if ! get_fwmark chosen; then
+		chosen=51820
+		while [[ -n $(ip -4 route show table $chosen 2>/dev/null) || -n $(ip -6 route show table $chosen 2>/dev/null) ]]; do
+			((chosen++))
+		done
+		cmd awg set "$INTERFACE" fwmark "$chosen"
+	fi
+	printf -v "$1" "%d" "$chosen"
+}
+
+# Encode the already validated interface name in the table identifier.
+# Never add to, flush, or replace a pre-existing table.
+kill_switch_table() {
+	printf 'awgks_'
+	printf '%s' "$INTERFACE" | od -An -tx1 | tr -d ' \n'
+}
+
+# Allocate an unused priority pair before the regular policy rules.
+# Refuse to share a routing table with other policy users.
+kill_switch_priority() {
+	local proto rules pref=32766 first
+	for proto in -4 -6; do
+		rules="$(ip -N "$proto" rule show)" || die "Cannot read policy rules"
+		if [[ -n $(ip "$proto" route show table "$1" 2>/dev/null) ]] ||
+		   awk -v t="$1" '{ for (i=1; i<NF; i++) if ($i=="lookup" && $(i+1)==t) found=1 } END { exit !found }' <<< "$rules"; then
+			die "Routing table $1 is already in use"
+		fi
+		first="$(awk -F: '$1+0>0 { print $1+0; exit }' <<< "$rules")"
+		[[ -z $first || $first -ge $pref ]] || pref=$first
+	done
+	[[ $pref -gt 2 ]] || die "No room for MultiPeerKillSwitch policy rules"
+	KILL_SWITCH_PREF=$((pref - 2))
+}
+
+# A stopped userspace daemon may already have removed the TUN. Recover
+# the mark and priorities from our rules, even if the profile was edited.
+read_kill_switch() {
+	local table tables rules
+	type -p nft >/dev/null || return 1
+	if ! tables="$(nft list tables 2>&1)"; then
+		# A profile edited after up cannot tell us whether rules exist.
+		[[ $tables == *"not supported"* ]] && return 1
+		die "Cannot list nftables tables"
+	fi
+	table="$(kill_switch_table)"
+	[[ $'\n'$tables$'\n' == *$'\n'"table inet $table"$'\n'* ]] || return 1
+	rules="$(nft list table inet "$table")" || die "Cannot read $table"
+	[[ $rules == *"chain awg_quick_output_v1 {"* ]] || die "Unknown table $table"
+	[[ $rules =~ chain[[:space:]]awg_quick_input_v1_([1-9][0-9]*)_([1-9][0-9]*)[[:space:]] ]] || die "Unknown rules in $table"
+	KILL_SWITCH_MARK="${BASH_REMATCH[1]}"
+	KILL_SWITCH_PREF="${BASH_REMATCH[2]}"
+	DEFAULT_TABLE="$KILL_SWITCH_MARK"
+	DEFAULT_RULES=( -4 -6 )
+	MAIN_RULES=( -4 -6 )
+}
+
+remove_default_rules() {
+	local proto ret=0 lookup_pref=( ) main_pref=( )
+	if [[ -n $KILL_SWITCH_PREF ]]; then
+		lookup_pref=( pref "$((KILL_SWITCH_PREF + 1))" )
+		main_pref=( pref "$KILL_SWITCH_PREF" )
+	fi
+	for proto in "${DEFAULT_RULES[@]}"; do
+		cmd ip "$proto" rule delete "${lookup_pref[@]}" not fwmark "$DEFAULT_TABLE" table "$DEFAULT_TABLE" || ret=1
+	done
+	for proto in "${MAIN_RULES[@]}"; do
+		cmd ip "$proto" rule delete "${main_pref[@]}" table main suppress_prefixlength 0 || ret=1
+	done
+	return "$ret"
+}
+
+remove_kill_switch() {
+	cmd nft delete table inet "$(kill_switch_table)"
+}
+
+validate_kill_switch() {
+	local routes count
+	[[ -z $TABLE || $TABLE == auto ]] || die "MultiPeerKillSwitch requires automatic routing"
+	type -p nft >/dev/null || die "MultiPeerKillSwitch requires nftables"
+	routes="$(awg show "$INTERFACE" allowed-ips)" || die "Cannot read active peers"
+	count="$(awk 'NF { n++ } END { print n+0 }' <<< "$routes")"
+	[[ $count -ge 2 && $count -eq $PEER_SECTIONS ]] || die "MultiPeerKillSwitch requires at least two distinct peers"
+	awk '{ for (i=2; i<=NF; i++) { if ($i=="0.0.0.0/0") v4=1; if ($i=="::/0") v6=1 } }
+	     END { exit !(v4 && v6) }' <<< "$routes" || die "MultiPeerKillSwitch requires both default routes"
+}
+
+install_kill_switch() {
+	local port mark table dns family dns_rules=""
+	table="$(kill_switch_table)"
+	port="$(awg show "$INTERFACE" listen-port)"
+	[[ $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 ]] || die "Missing AWG listen port"
+	ensure_fwmark mark
+	[[ $mark -gt 0 ]] || die "Missing AWG firewall mark"
+	kill_switch_priority "$mark"
+	for dns in "${DNS[@]}"; do
+		if [[ $dns =~ ^[0-9.]+$ ]]; then
+			family=ip
+		elif [[ $dns =~ ^[a-fA-F0-9:.]+$ && $dns == *:* ]]; then
+			family=ip6
+		else
+			die "MultiPeerKillSwitch requires numeric DNS addresses"
+		fi
+		printf -v dns_rules '%soifname "%s" %s daddr %s meta l4proto { tcp, udp } th dport 53 accept\n' "$dns_rules" "$INTERFACE" "$family" "$dns"
+	done
+	if [[ -n $dns_rules ]]; then
+		dns_rules+="meta l4proto { tcp, udp } th dport 53 drop"
+	fi
+	# Add both address families and directions in a single nft transaction.
+	# Keep local resolver stubs reachable. Their upstream packets still pass
+	# through the output hook and cannot use a physical interface directly.
+	cmd nft -f - <<-EOF
+	create table inet $table
+	add chain inet $table awg_quick_output_v1 { type filter hook output priority filter; policy drop; }
+	add chain inet $table awg_quick_input_v1_${mark}_$KILL_SWITCH_PREF { type filter hook input priority filter; policy drop; }
+	table inet $table {
+		chain awg_quick_output_v1 {
+			oifname "lo" accept
+			meta mark $mark udp sport $port accept
+			$dns_rules
+			oifname "$INTERFACE" accept
+			meta nfproto ipv4 udp sport 68 udp dport 67 accept
+			meta nfproto ipv6 udp sport 546 udp dport 547 accept
+			ip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept
+		}
+		chain awg_quick_input_v1_${mark}_$KILL_SWITCH_PREF {
+			iifname { "lo", "$INTERFACE" } accept
+			udp dport $port accept
+			meta nfproto ipv4 udp sport 67 udp dport 68 accept
+			meta nfproto ipv6 udp sport 547 udp dport 546 accept
+			ip6 hoplimit 255 icmpv6 type { nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept
+			meta l4proto { icmp, ipv6-icmp } ct state related accept
+		}
+	}
+	EOF
+	KILL_SWITCH_MARK="$mark"
+}
+
 HAVE_SET_FIREWALL=0
 add_default() {
 	local table line
-	if ! get_fwmark table; then
-		table=51820
-		while [[ -n $(ip -4 route show table $table 2>/dev/null) || -n $(ip -6 route show table $table 2>/dev/null) ]]; do
-			((table++))
-		done
-		cmd awg set "$INTERFACE" fwmark $table
-	fi
+	ensure_fwmark table
 	local proto=-4 iptables=iptables pf=ip
 	[[ $1 == *:* ]] && proto=-6 iptables=ip6tables pf=ip6
-	cmd ip $proto rule add not fwmark $table table $table
-	cmd ip $proto rule add table main suppress_prefixlength 0
+	local lookup_pref=( ) main_pref=( )
+	if [[ -n $KILL_SWITCH_MARK ]]; then
+		lookup_pref=( pref "$((KILL_SWITCH_PREF + 1))" )
+		main_pref=( pref "$KILL_SWITCH_PREF" )
+	fi
+	DEFAULT_TABLE="$table"
+	cmd ip "$proto" rule add "${lookup_pref[@]}" not fwmark "$table" table "$table"
+	DEFAULT_RULES+=( "$proto" )
+	cmd ip "$proto" rule add "${main_pref[@]}" table main suppress_prefixlength 0
+	MAIN_RULES+=( "$proto" )
 	cmd ip $proto route add "$1" dev "$INTERFACE" table $table
 
 	local marker="-m comment --comment \"awg-quick(8) rule for $INTERFACE\"" restore=$'*raw\n' nftable="wg-quick-$INTERFACE" nftcmd
@@ -263,6 +415,13 @@ save_config() {
 	done < <(resolvconf -l "$(resolvconf_iface_prefix)$INTERFACE" 2>/dev/null || cat "/etc/resolvconf/run/interface/$(resolvconf_iface_prefix)$INTERFACE" 2>/dev/null)
 	[[ -n $MTU && $(ip link show dev "$INTERFACE") =~ mtu\ ([0-9]+) ]] && new_config+="MTU = ${BASH_REMATCH[1]}"$'\n'
 	[[ -n $TABLE ]] && new_config+="Table = $TABLE"$'\n'
+	if [[ $HAVE_MULTI_PEER_KILL_SWITCH -eq 1 ]]; then
+		if [[ $MULTI_PEER_KILL_SWITCH -eq 1 ]]; then
+			new_config+=$'MultiPeerKillSwitch = true\n'
+		else
+			new_config+=$'MultiPeerKillSwitch = false\n'
+		fi
+	fi
 	[[ $SAVE_CONFIG -eq 0 ]] || new_config+=$'SaveConfig = true\n'
 	for cmd in "${PRE_UP[@]}"; do
 		new_config+="PreUp = $cmd"$'\n'
@@ -316,6 +475,8 @@ cmd_usage() {
 	  - PreUp, PostUp, PreDown, PostDown: script snippets which will be executed
 	    by bash(1) at the corresponding phases of the link, most commonly used
 	    to configure DNS. The string \`%i' is expanded to INTERFACE.
+	  - MultiPeerKillSwitch: if true, require two or more peers, both default
+	    routes and nftables. Restricts the whole host, including LAN access.
 	  - SaveConfig: if set to \`true', the configuration is saved from the current
 	    state of the interface upon shutdown.
 
@@ -323,33 +484,86 @@ cmd_usage() {
 	_EOF
 }
 
+# Run every cleanup step even if a hook, DNS helper or device has failed.
+# Only remove the policy rules actually added by this attempt.
+rollback_up() {
+	local status=$? failed=0
+	trap - EXIT
+	trap '' INT TERM
+	if [[ $HAVE_SET_DNS -eq 1 ]]; then
+		unset_dns || failed=1
+	fi
+	if [[ $HAVE_SET_FIREWALL -eq 1 ]]; then
+		remove_firewall || failed=1
+	fi
+	remove_default_rules || failed=1
+	if ip link show dev "$INTERFACE" >/dev/null 2>&1; then
+		cmd ip link delete dev "$INTERFACE" || failed=1
+	fi
+	if [[ -n $KILL_SWITCH_MARK ]]; then
+		remove_kill_switch || failed=1
+	fi
+	[[ $failed -eq 0 ]] || echo "$PROGRAM: incomplete rollback for $INTERFACE" >&2
+	exit "$status"
+}
+
 cmd_up() {
-	local i
+	local i interrupted=0 routes
 	[[ -z $(ip link show dev "$INTERFACE" 2>/dev/null) ]] || die "\`$INTERFACE' already exists"
-	trap 'del_if; exit' INT TERM EXIT
+	# A signal can arrive between a successful command and its bookkeeping.
+	# Defer exit until the current step has recorded the resources it owns.
+	trap 'interrupted=1' INT TERM
 	add_if
+	trap rollback_up EXIT
+	[[ $interrupted -eq 0 ]] || exit 1
 	execute_hooks "${PRE_UP[@]}"
 	set_config
+	[[ $MULTI_PEER_KILL_SWITCH -eq 0 ]] || validate_kill_switch
 	for i in "${ADDRESSES[@]}"; do
 		add_addr "$i"
 	done
 	set_mtu_up
+	[[ $MULTI_PEER_KILL_SWITCH -eq 0 ]] || install_kill_switch
+	[[ $interrupted -eq 0 ]] || exit 1
 	set_dns
-	for i in $(while read -r _ i; do for i in $i; do [[ $i =~ ^[0-9a-z:.]+/[0-9]+$ ]] && echo "$i"; done; done < <(awg show "$INTERFACE" allowed-ips) | sort -nr -k 2 -t /); do
+	routes="$(awg show "$INTERFACE" allowed-ips)" || die "Cannot read active routes"
+	for i in $(while read -r _ i; do for i in $i; do [[ $i =~ ^[0-9a-z:.]+/[0-9]+$ ]] && echo "$i"; done; done <<< "$routes" | sort -nr -k 2 -t /); do
 		add_route "$i"
+		[[ $interrupted -eq 0 ]] || exit 1
 	done
+	trap 'exit 1' INT TERM
+	[[ $interrupted -eq 0 ]] || exit 1
+	if [[ -n $KILL_SWITCH_MARK && ${#DEFAULT_RULES[@]} -ne 2 ]]; then
+		die "Missing MultiPeerKillSwitch default routes"
+	fi
 	execute_hooks "${POST_UP[@]}"
 	trap - INT TERM EXIT
 }
 
 cmd_down() {
-	[[ " $(awg show interfaces) " == *" $INTERFACE "* ]] || die "\`$INTERFACE' is not a WireGuard interface"
-	execute_hooks "${PRE_DOWN[@]}"
-	[[ $SAVE_CONFIG -eq 0 ]] || save_config
-	del_if
+	local present=0 failed=0
+	# Use the running state, not the next configuration on disk.
+	read_kill_switch || true
+	if [[ " $(awg show interfaces) " == *" $INTERFACE "* ]]; then
+		present=1
+		execute_hooks "${PRE_DOWN[@]}"
+		[[ $SAVE_CONFIG -eq 0 ]] || save_config
+	elif [[ -z $KILL_SWITCH_MARK || -n $(ip link show dev "$INTERFACE" 2>/dev/null) ]]; then
+		die "\`$INTERFACE' is not a WireGuard interface"
+	fi
+	if [[ -n $KILL_SWITCH_MARK ]]; then
+		remove_default_rules || failed=1
+		if [[ $present -eq 1 ]]; then
+			cmd ip link delete dev "$INTERFACE"
+		fi
+	else
+		del_if
+	fi
 	unset_dns || true
 	remove_firewall || true
+	[[ -z $KILL_SWITCH_MARK ]] || remove_kill_switch
 	execute_hooks "${POST_DOWN[@]}"
+	[[ $failed -eq 0 ]] || die "Could not remove all policy rules for $INTERFACE"
 }
 
 cmd_save() {
@@ -358,6 +572,9 @@ cmd_save() {
 }
 
 cmd_strip() {
+	if [[ $MULTI_PEER_KILL_SWITCH -eq 1 ]] || { [[ $UID == 0 ]] && read_kill_switch; }; then
+		die "strip cannot enforce MultiPeerKillSwitch; restart using awg-quick down and up"
+	fi
 	echo "$WG_CONFIG"
 }
 

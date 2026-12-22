@@ -15,7 +15,7 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/bin/awg-quick up %i
 ExecStop=/usr/bin/awg-quick down %i
-ExecReload=/bin/bash -c 'exec /usr/bin/awg syncconf %i <(exec /usr/bin/awg-quick strip %i)'
+ExecReload=:/bin/bash -c 'cfg=$(/usr/bin/awg-quick strip %i) && test -n "$cfg" && exec /usr/bin/awg syncconf %i <(echo "$cfg")'
 Environment=WG_ENDPOINT_RESOLUTION_RETRIES=infinity
 
 [Install]
