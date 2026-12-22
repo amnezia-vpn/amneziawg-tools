@@ -99,6 +99,21 @@ to configure custom DNS options or firewall rules. The special string `%i'
 is expanded to \fIINTERFACE\fP. Each one may be specified multiple times, in which case
 the commands are executed in order.
 .IP \(bu
+MultiPeerKillSwitch \(em Linux only, disabled by default. Set to
+\fItrue\fP to require two or more distinct peers, both IPv4 and IPv6 default
+routes, automatic routing and nftables. This option restricts local input and
+output for the entire network namespace, including LAN and remote management
+connections. It does not filter forwarded traffic or select a backup peer.
+Loopback, the tunnel, marked UDP transport, DHCP, IPv6 neighbor discovery and
+related ICMP errors remain available. When DNS servers are configured, TCP
+and UDP port 53 through the tunnel are limited to those servers.
+The rules take effect during \fIup\fP after the interface is brought up.
+They remain in place on loss of connectivity until \fIdown\fP or rollback
+of a failed startup. External firewall changes are not monitored. Use one
+protected tunnel per namespace. Restart the tunnel after configuration
+changes. A protected profile cannot be exported with \fIstrip\fP or applied
+with the service reload command.
+.IP \(bu
 SaveConfig \(em if set to `true', the configuration is saved from the current state of the
 interface upon shutdown. Any changes made to the configuration file before the
 interface is removed will therefore be overwritten.
@@ -251,10 +266,11 @@ For convenience, if only an interface name is supplied, it automatically chooses
 
 This will load the configuration file `/etc/wireguard/wgnet0.conf'.
 
-The \fIstrip\fP command is useful for reloading configuration files without disrupting active
-sessions:
+For ordinary profiles, check that \fIstrip\fP completed successfully before
+reloading an existing interface. For protected profiles, use \fIdown\fP and
+\fIup\fP instead.
 
-\fB    # wg syncconf wgnet0 <(wg-quick strip wgnet0)\fP
+\fB    # cfg=$(awg-quick strip wgnet0) && test -n "$cfg" && awg syncconf wgnet0 <(echo "$cfg")\fP
 
 .SH SEE ALSO
 .BR wg (8),
