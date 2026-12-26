@@ -96,7 +96,7 @@ int showconf_main(int argc, const char *argv[])
 	if (device->flags & WGDEVICE_HAS_MAX_HANDSHAKE_ATTEMPTS)
 		printf("MaxHandshakeAttempts = %s\n", u16_range_to_string(device->max_handshake_attempts));
 	if (device->flags & WGDEVICE_HAS_RANDOM_TRAILERS)
-		printf("RandomTrailers = %s\n", device->random_trailers ? "on" : "off");
+		printf("RandomTrailers = %s\n", random_trailers_to_string(device->random_trailers));
 	if (device->flags & WGDEVICE_HAS_DISABLE_COOKIES)
 		printf("DisableCookies = %s\n", device->disable_cookies ? "on" : "off");
 
