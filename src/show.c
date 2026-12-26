@@ -260,7 +260,7 @@ static void pretty_print(struct wgdevice *device)
 	if (!u16_range_is_zero(device->max_handshake_attempts))
 		terminal_printf("  " TERMINAL_BOLD "max handshake attempts" TERMINAL_RESET ": %s\n", u16_range_to_string(device->max_handshake_attempts));
 	if (device->flags & WGDEVICE_HAS_RANDOM_TRAILERS)
-		terminal_printf("  " TERMINAL_BOLD "random trailers" TERMINAL_RESET ": %s\n", device->random_trailers ? "on" : "off");
+		terminal_printf("  " TERMINAL_BOLD "random trailers" TERMINAL_RESET ": %s\n", random_trailers_to_string(device->random_trailers));
 	if (device->flags & WGDEVICE_HAS_DISABLE_COOKIES)
 		terminal_printf("  " TERMINAL_BOLD "disable cookies" TERMINAL_RESET ": %s\n", device->disable_cookies ? "on" : "off");
 
@@ -327,7 +327,7 @@ static void dump_print(struct wgdevice *device, bool with_interface)
 	printf("%s\t", u16_range_to_string(device->reject_after_time));
 	printf("%s\t", u16_range_to_string(device->keepalive_timeout));
 	printf("%s\t", u16_range_to_string(device->max_handshake_attempts));
-	printf("%s\t", device->random_trailers ? "on" : "off");
+	printf("%s\t", random_trailers_to_string(device->random_trailers));
 	printf("%s\t", device->disable_cookies ? "on" : "off");
 
 	if (device->fwmark)
@@ -476,7 +476,7 @@ static bool ugly_print(struct wgdevice *device, const char *param, bool with_int
 	} else if (!strcmp(param, "random-trailers")) {
 		if (with_interface)
 			printf("%s\t", device->name);
-		printf("%s\n", device->random_trailers ? "on" : "off");
+		printf("%s\n", random_trailers_to_string(device->random_trailers));
 	} else if (!strcmp(param, "disable-cookies")) {
 		if (with_interface)
 			printf("%s\t", device->name);

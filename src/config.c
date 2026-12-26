@@ -446,6 +446,19 @@ err:
 	return false;
 }
 
+static inline bool parse_random_trailers(uint8_t *device_value, const char *name, const char *value) {
+	bool enabled;
+
+	if (!strcasecmp(value, "all") || !strcmp(value, "2")) {
+		*device_value = RANDOM_TRAILERS_ALL;
+		return true;
+	}
+	if (!parse_bool(&enabled, name, value))
+		return false;
+	*device_value = enabled ? RANDOM_TRAILERS_HANDSHAKES : RANDOM_TRAILERS_OFF;
+	return true;
+}
+
 static bool process_line(struct config_ctx *ctx, const char *line)
 {
 	const char *value;
@@ -574,7 +587,7 @@ static bool process_line(struct config_ctx *ctx, const char *line)
 			if (ret)
 				ctx->device->flags |= WGDEVICE_HAS_MAX_HANDSHAKE_ATTEMPTS;
 		} else if (key_match("RandomTrailers")) {
-			ret = parse_bool(&ctx->device->random_trailers, "RandomTrailers", value);
+			ret = parse_random_trailers(&ctx->device->random_trailers, "RandomTrailers", value);
 			if (ret)
 				ctx->device->flags |= WGDEVICE_HAS_RANDOM_TRAILERS;
 		} else if (key_match("DisableCookies")) {
@@ -920,7 +933,7 @@ struct wgdevice *config_read_cmd(const char *argv[], int argc)
 			argv += 2;
 			argc -= 2;
 		} else if (!strcmp(argv[0], "random-trailers") && argc >= 2 && !peer) {
-			if (!parse_bool(&device->random_trailers, "random-trailers", argv[1]))
+			if (!parse_random_trailers(&device->random_trailers, "random-trailers", argv[1]))
 				goto error;
 			device->flags |= WGDEVICE_HAS_RANDOM_TRAILERS;
 			argv += 2;

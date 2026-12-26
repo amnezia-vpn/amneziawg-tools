@@ -133,8 +133,20 @@ struct wgdevice {
 		max_handshake_attempts;
 	uint8_t header_protection_key[WG_KEY_LEN];
 	char *i1, *i2, *i3, *i4, *i5;
-	bool random_trailers, disable_cookies;
+	uint8_t random_trailers;
+	bool disable_cookies;
 };
+
+enum {
+	RANDOM_TRAILERS_OFF,
+	RANDOM_TRAILERS_HANDSHAKES,
+	RANDOM_TRAILERS_ALL
+};
+
+static inline const char *random_trailers_to_string(uint8_t mode)
+{
+	return mode == RANDOM_TRAILERS_ALL ? "all" : mode ? "on" : "off";
+}
 
 #define for_each_wgpeer(__dev, __peer) for ((__peer) = (__dev)->first_peer; (__peer); (__peer) = (__peer)->next_peer)
 #define for_each_wgallowedip(__peer, __allowedip) for ((__allowedip) = (__peer)->first_allowedip; (__allowedip); (__allowedip) = (__allowedip)->next_allowedip)

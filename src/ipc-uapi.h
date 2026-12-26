@@ -313,7 +313,7 @@ static int userspace_get_device(struct wgdevice **out, const char *iface)
 			if (u16_range_from_string(&dev->max_handshake_attempts, value))
 				dev->flags |= WGDEVICE_HAS_MAX_HANDSHAKE_ATTEMPTS;
 		} else if (!peer && !strcmp(key, "random_trailers")) {
-			dev->random_trailers = NUM(1U);
+			dev->random_trailers = NUM(2U);
 			dev->flags |= WGDEVICE_HAS_RANDOM_TRAILERS;
 		} else if (!peer && !strcmp(key, "disable_cookies")) {
 			dev->disable_cookies = NUM(1U);
