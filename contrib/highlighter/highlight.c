@@ -55,6 +55,9 @@ static const char *colormap[] = {
 	[HighlightSaveConfig] = TERMINAL_FG_BLUE,
 	[HighlightCmd] = TERMINAL_FG_WHITE,
 #endif
+	[HighlightRelayKey] = TERMINAL_FG_YELLOW TERMINAL_BOLD,
+	[HighlightRelayPath] = TERMINAL_FG_GREEN,
+	[HighlightRandomTrailers] = TERMINAL_FG_BLUE,
 	[HighlightError] = TERMINAL_FG_RED TERMINAL_UNDERLINE
 };
 

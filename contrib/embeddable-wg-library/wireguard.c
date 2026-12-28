@@ -27,7 +27,7 @@
 /* wireguard.h netlink uapi: */
 
 #define WG_GENL_NAME "amneziawg"
-#define WG_GENL_VERSION 1
+#define WG_GENL_VERSION_RELAY 4
 
 enum wg_cmd {
 	WG_CMD_GET_DEVICE,
@@ -85,6 +85,8 @@ enum wgpeer_attribute {
 	WGPEER_A_ALLOWEDIPS,
 	WGPEER_A_PROTOCOL_VERSION,
 	WGPEER_A_AWG,
+	WGPEER_A_RELAY_KEY,
+	WGPEER_A_RELAY_PATH,
 	__WGPEER_A_LAST
 };
 
@@ -791,23 +793,27 @@ static int get_family_id_attr_cb(const struct nlattr *attr, void *data)
 	if (type == CTRL_ATTR_FAMILY_ID &&
 	    mnl_attr_validate(attr, MNL_TYPE_U16) < 0)
 		return MNL_CB_ERROR;
+	if (type == CTRL_ATTR_VERSION &&
+	    mnl_attr_validate(attr, MNL_TYPE_U32) < 0)
+		return MNL_CB_ERROR;
 	tb[type] = attr;
 	return MNL_CB_OK;
 }
 
 static int get_family_id_cb(const struct nlmsghdr *nlh, void *data)
 {
-	uint16_t *p_id = data;
+	struct mnlg_socket *nlg = data;
 	struct nlattr *tb[CTRL_ATTR_MAX + 1] = { 0 };
 
 	mnl_attr_parse(nlh, sizeof(struct genlmsghdr), get_family_id_attr_cb, tb);
-	if (!tb[CTRL_ATTR_FAMILY_ID])
+	if (!tb[CTRL_ATTR_FAMILY_ID] || !tb[CTRL_ATTR_VERSION])
 		return MNL_CB_ERROR;
-	*p_id = mnl_attr_get_u16(tb[CTRL_ATTR_FAMILY_ID]);
+	nlg->id = mnl_attr_get_u16(tb[CTRL_ATTR_FAMILY_ID]);
+	nlg->version = mnl_attr_get_u32(tb[CTRL_ATTR_VERSION]);
 	return MNL_CB_OK;
 }
 
-static struct mnlg_socket *mnlg_socket_open(const char *family_name, uint8_t version)
+static struct mnlg_socket *mnlg_socket_open(const char *family_name)
 {
 	struct mnlg_socket *nlg;
 	struct nlmsghdr *nlh;
@@ -846,13 +852,12 @@ static struct mnlg_socket *mnlg_socket_open(const char *family_name, uint8_t ver
 	}
 
 	errno = 0;
-	if (mnlg_socket_recv_run(nlg, get_family_id_cb, &nlg->id) < 0) {
+	if (mnlg_socket_recv_run(nlg, get_family_id_cb, nlg) < 0) {
 		errno = errno == ENOENT ? EPROTONOSUPPORT : errno;
 		err = errno ? -errno : -ENOSYS;
 		goto err_mnlg_socket_recv_run;
 	}
 
-	nlg->version = version;
 	errno = 0;
 	return nlg;
 
@@ -1088,9 +1093,31 @@ int wg_set_device(wg_device *dev)
 	struct nlmsghdr *nlh;
 	struct mnlg_socket *nlg;
 
-	nlg = mnlg_socket_open(WG_GENL_NAME, WG_GENL_VERSION);
+	nlg = mnlg_socket_open(WG_GENL_NAME);
 	if (!nlg)
 		return -errno;
+
+	/* Reject unsupported fields before sending any part of a multipart update. */
+	wg_for_each_peer(dev, peer) {
+		if ((peer->flags & (WGPEER_HAS_RELAY_KEY | WGPEER_HAS_RELAY_PATH)) && nlg->version < WG_GENL_VERSION_RELAY) {
+			ret = -EOPNOTSUPP;
+			goto out;
+		}
+		if ((peer->flags & WGPEER_HAS_RELAY_PATH) && peer->relay_path_len > WG_RELAY_PATH_MAX) {
+			ret = -EINVAL;
+			goto out;
+		}
+		if ((peer->flags & WGPEER_HAS_PERSISTENT_KEEPALIVE_INTERVAL) && peer->persistent_keepalive_interval_max) {
+			if (peer->persistent_keepalive_interval_max < peer->persistent_keepalive_interval) {
+				ret = -EINVAL;
+				goto out;
+			}
+			if (nlg->version < 3 && peer->persistent_keepalive_interval_max != peer->persistent_keepalive_interval) {
+				ret = -EOPNOTSUPP;
+				goto out;
+			}
+		}
+	}
 
 again:
 	nlh = mnlg_msg_prepare(nlg, WG_CMD_SET_DEVICE, NLM_F_REQUEST | NLM_F_ACK);
@@ -1131,6 +1158,14 @@ again:
 				if (!mnl_attr_put_check(nlh, mnl_ideal_socket_buffer_size(), WGPEER_A_PRESHARED_KEY, sizeof(peer->preshared_key), peer->preshared_key))
 					goto toobig_peers;
 			}
+			if ((peer->flags & WGPEER_HAS_RELAY_KEY) &&
+			    !mnl_attr_put_check(nlh, mnl_ideal_socket_buffer_size(), WGPEER_A_RELAY_KEY,
+						sizeof(peer->relay_key), peer->relay_key))
+				goto toobig_peers;
+			if ((peer->flags & WGPEER_HAS_RELAY_PATH) &&
+			    !mnl_attr_put_check(nlh, mnl_ideal_socket_buffer_size(), WGPEER_A_RELAY_PATH,
+						peer->relay_path_len, peer->relay_path))
+				goto toobig_peers;
 			if (peer->endpoint.addr.sa_family == AF_INET) {
 				if (!mnl_attr_put_check(nlh, mnl_ideal_socket_buffer_size(), WGPEER_A_ENDPOINT, sizeof(peer->endpoint.addr4), &peer->endpoint.addr4))
 					goto toobig_peers;
@@ -1139,7 +1174,15 @@ again:
 					goto toobig_peers;
 			}
 			if (peer->flags & WGPEER_HAS_PERSISTENT_KEEPALIVE_INTERVAL) {
-				if (!mnl_attr_put_u16_check(nlh, mnl_ideal_socket_buffer_size(), WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL, peer->persistent_keepalive_interval))
+				uint16_t interval = peer->persistent_keepalive_interval;
+				uint16_t max_interval = peer->persistent_keepalive_interval_max ?: interval;
+
+				/* Since ABI 3 a fixed keepalive is a range with equal ends. */
+				if (nlg->version < 3) {
+					if (!mnl_attr_put_u16_check(nlh, mnl_ideal_socket_buffer_size(), WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL, interval))
+						goto toobig_peers;
+				} else if (!mnl_attr_put_u32_check(nlh, mnl_ideal_socket_buffer_size(), WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL,
+								   interval | ((uint32_t)max_interval << 16)))
 					goto toobig_peers;
 			}
 		}
@@ -1295,6 +1338,25 @@ static int parse_peer(const struct nlattr *attr, void *data)
 				peer->flags |= WGPEER_HAS_PRESHARED_KEY;
 		}
 		break;
+	case WGPEER_A_RELAY_KEY:
+		if (mnl_attr_get_payload_len(attr) != sizeof(peer->relay_key)) {
+			errno = EPROTO;
+			return MNL_CB_ERROR;
+		}
+		memcpy(peer->relay_key, mnl_attr_get_payload(attr), sizeof(peer->relay_key));
+		if (!wg_key_is_zero(peer->relay_key))
+			peer->flags |= WGPEER_HAS_RELAY_KEY;
+		break;
+	case WGPEER_A_RELAY_PATH:
+		if (mnl_attr_get_payload_len(attr) > sizeof(peer->relay_path)) {
+			errno = EPROTO;
+			return MNL_CB_ERROR;
+		}
+		peer->relay_path_len = mnl_attr_get_payload_len(attr);
+		memcpy(peer->relay_path, mnl_attr_get_payload(attr), peer->relay_path_len);
+		if (peer->relay_path_len)
+			peer->flags |= WGPEER_HAS_RELAY_PATH;
+		break;
 	case WGPEER_A_ENDPOINT: {
 		struct sockaddr *addr;
 
@@ -1308,8 +1370,17 @@ static int parse_peer(const struct nlattr *attr, void *data)
 		break;
 	}
 	case WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL:
-		if (!mnl_attr_validate(attr, MNL_TYPE_U16))
+		if (mnl_attr_get_payload_len(attr) == sizeof(uint16_t)) {
 			peer->persistent_keepalive_interval = mnl_attr_get_u16(attr);
+		} else if (mnl_attr_get_payload_len(attr) == sizeof(uint32_t)) {
+			uint32_t range = mnl_attr_get_u32(attr);
+
+			peer->persistent_keepalive_interval = (uint16_t)range;
+			if (range >> 16 != peer->persistent_keepalive_interval)
+				peer->persistent_keepalive_interval_max = range >> 16;
+		} else
+			break;
+		peer->flags |= WGPEER_HAS_PERSISTENT_KEEPALIVE_INTERVAL;
 		break;
 	case WGPEER_A_LAST_HANDSHAKE_TIME:
 		if (mnl_attr_get_payload_len(attr) == sizeof(peer->last_handshake_time))
@@ -1345,7 +1416,7 @@ static int parse_peers(const struct nlattr *attr, void *data)
 		device->last_peer = new_peer;
 	}
 	ret = mnl_attr_parse_nested(attr, parse_peer, new_peer);
-	if (!ret)
+	if (ret != MNL_CB_OK)
 		return ret;
 	if (!(new_peer->flags & WGPEER_HAS_PUBLIC_KEY)) {
 		errno = ENXIO;
@@ -1436,7 +1507,7 @@ try_again:
 	if (!*device)
 		return -errno;
 
-	nlg = mnlg_socket_open(WG_GENL_NAME, WG_GENL_VERSION);
+	nlg = mnlg_socket_open(WG_GENL_NAME);
 	if (!nlg) {
 		wg_free_device(*device);
 		*device = NULL;

@@ -19,6 +19,11 @@ bool key_from_base64(uint8_t key[static WG_KEY_LEN], const char *base64);
 void key_to_hex(char hex[static WG_KEY_LEN_HEX], const uint8_t key[static WG_KEY_LEN]);
 bool key_from_hex(uint8_t key[static WG_KEY_LEN], const char *hex);
 
+#define WG_RELAY_PATH_HEX_SIZE (WG_RELAY_PATH_MAX * 2 + 1)
+void relay_path_to_hex(char hex[static WG_RELAY_PATH_HEX_SIZE], const struct wgpeer *peer);
+bool relay_path_from_hex(struct wgpeer *peer, const char *hex);
+
+bool key_generate(uint8_t key[static WG_KEY_LEN]);
 bool key_is_zero(const uint8_t key[static WG_KEY_LEN]);
 
 #endif

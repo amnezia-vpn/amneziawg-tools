@@ -91,6 +91,17 @@ static bool is_valid_key(string_span_t s)
 	return true;
 }
 
+static bool is_valid_relay_path(string_span_t s)
+{
+	if (s.len > 128 || s.len % 2)
+		return false;
+	for (size_t i = 0; i < s.len; ++i) {
+		if (!is_hexadecimal(s.s[i]))
+			return false;
+	}
+	return true;
+}
+
 static bool is_valid_hostname(string_span_t s)
 {
 	size_t num_digit = 0, num_entity = s.len;
@@ -221,6 +232,17 @@ static bool is_valid_persistentkeepalive(string_span_t s)
 	return is_valid_uint(s, false, 0, 65535);
 }
 
+static bool is_valid_on_off(string_span_t s)
+{
+	if (is_caseless_same(s, "on") || is_caseless_same(s, "off"))
+		return true;
+	for (size_t i = 0; i < s.len; ++i) {
+		if (!is_decimal(s.s[i]))
+			return false;
+	}
+	return s.len != 0;
+}
+
 #ifndef MOBILE_WGQUICK_SUBSET
 
 static bool is_valid_fwmark(string_span_t s)
@@ -344,6 +366,7 @@ enum field {
 	Address,
 	DNS,
 	MTU,
+	RandomTrailers,
 #ifndef MOBILE_WGQUICK_SUBSET
 	FwMark,
 	Table,
@@ -354,6 +377,8 @@ enum field {
 	PeerSection,
 	PublicKey,
 	PresharedKey,
+	RelayKey,
+	RelayPath,
 	AllowedIPs,
 	Endpoint,
 	PersistentKeepalive,
@@ -378,8 +403,11 @@ static enum field get_field(string_span_t s)
 	check_enum(Address);
 	check_enum(DNS);
 	check_enum(MTU);
+	check_enum(RandomTrailers);
 	check_enum(PublicKey);
 	check_enum(PresharedKey);
+	check_enum(RelayKey);
+	check_enum(RelayPath);
 	check_enum(AllowedIPs);
 	check_enum(Endpoint);
 	check_enum(PersistentKeepalive);
@@ -516,11 +544,20 @@ static void highlight_value(struct highlight_span_array *ret, const string_span_
 	case PublicKey:
 		append_highlight_span(ret, parent.s, s, is_valid_key(s) ? HighlightPublicKey : HighlightError);
 		break;
+	case RelayPath:
+		append_highlight_span(ret, parent.s, s, is_valid_relay_path(s) ? HighlightRelayPath : HighlightError);
+		break;
+	case RelayKey:
+		append_highlight_span(ret, parent.s, s, is_valid_key(s) ? HighlightRelayKey : HighlightError);
+		break;
 	case PresharedKey:
 		append_highlight_span(ret, parent.s, s, is_valid_key(s) ? HighlightPresharedKey : HighlightError);
 		break;
 	case MTU:
 		append_highlight_span(ret, parent.s, s, is_valid_mtu(s) ? HighlightMTU : HighlightError);
+		break;
+	case RandomTrailers:
+		append_highlight_span(ret, parent.s, s, is_valid_on_off(s) ? HighlightRandomTrailers : HighlightError);
 		break;
 #ifndef MOBILE_WGQUICK_SUBSET
 	case SaveConfig:
@@ -591,7 +628,8 @@ struct highlight_span *highlight_config(const char *config)
 					current_span.len = len_at_last_space;
 					highlight_value(&ret, s, current_span, current_field);
 				} else {
-					append_highlight_span(&ret, s.s, (string_span_t){ s.s + equals_location, 1 }, HighlightError);
+					append_highlight_span(&ret, s.s, (string_span_t){ s.s + equals_location, 1 },
+							      current_field == RelayPath ? HighlightDelimiter : HighlightError);
 				}
 			} else if (state == OnSection) {
 				current_span.len = len_at_last_space;

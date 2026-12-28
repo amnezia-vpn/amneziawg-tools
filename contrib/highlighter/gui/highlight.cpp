@@ -29,6 +29,9 @@ static QColor colormap[] = {
 	[HighlightSaveConfig] = QColor("#c397d8"),
 	[HighlightCmd] = QColor("#969896"),
 #endif
+	[HighlightRelayKey] = QColor("#7aa6da"),
+	[HighlightRelayPath] = QColor("#b9ca4a"),
+	[HighlightRandomTrailers] = QColor("#c397d8"),
 	[HighlightError] = QColor("#d54e53")
 };
 

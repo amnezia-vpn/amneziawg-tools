@@ -115,7 +115,7 @@ err:
 static inline bool parse_key(uint8_t key[static WG_KEY_LEN], const char *value)
 {
 	if (!key_from_base64(key, value)) {
-		fprintf(stderr, "Key is not the correct length or format: `%s'\n", value);
+		fprintf(stderr, "Key is not the correct length or format\n");
 		memset(key, 0, WG_KEY_LEN);
 		return false;
 	}
@@ -150,7 +150,7 @@ static bool parse_keyfile(uint8_t key[static WG_KEY_LEN], const char *path)
 
 	while ((c = getc(f)) != EOF) {
 		if (!char_is_space(c)) {
-			fprintf(stderr, "Found trailing character in key file: `%c'\n", c);
+			fprintf(stderr, "Found trailing character in key file\n");
 			goto out;
 		}
 	}
@@ -163,6 +163,16 @@ static bool parse_keyfile(uint8_t key[static WG_KEY_LEN], const char *path)
 out:
 	fclose(f);
 	return ret;
+}
+
+static bool parse_relay_path(struct wgpeer *peer, const char *value)
+{
+	if (!relay_path_from_hex(peer, value)) {
+		fprintf(stderr, "RelayPath must be an even number of hex digits (at most %u)\n", 2U * WG_RELAY_PATH_MAX);
+		return false;
+	}
+	peer->flags |= WGPEER_HAS_RELAY_PATH;
+	return true;
 }
 
 static inline bool parse_ip(struct wgallowedip *allowedip, const char *value)
@@ -601,6 +611,12 @@ static bool process_line(struct config_ctx *ctx, const char *line)
 			ret = parse_key(ctx->last_peer->preshared_key, value);
 			if (ret)
 				ctx->last_peer->flags |= WGPEER_HAS_PRESHARED_KEY;
+		} else if (key_match("RelayKey")) {
+			ret = parse_key(ctx->last_peer->relay_key, value);
+			if (ret)
+				ctx->last_peer->flags |= WGPEER_HAS_RELAY_KEY;
+		} else if (!strncasecmp(line, "RelayPath=", sizeof("RelayPath=") - 1)) {
+			ret = parse_relay_path(ctx->last_peer, line + sizeof("RelayPath=") - 1);
 		} else if (key_match("AdvancedSecurity")) {
 			ret = parse_bool(&ctx->last_peer->awg, "AdvancedSecurity", value);
 			if (ret)
@@ -614,14 +630,21 @@ static bool process_line(struct config_ctx *ctx, const char *line)
 #undef key_match
 
 error:
-	fprintf(stderr, "Line unrecognized: `%s'\n", line);
+	if (!strncasecmp(line, "RelayKey=", sizeof("RelayKey=") - 1))
+		fprintf(stderr, "Invalid RelayKey entry (expected %s)\n",
+			ctx->is_peer_section ? "a 32-byte Base64 key" : "in [Peer]");
+	else if (!strncasecmp(line, "RelayKey", sizeof("RelayKey") - 1))
+		fprintf(stderr, "Unrecognized RelayKey field\n");
+	else
+		fprintf(stderr, "Line unrecognized: `%s'\n", line);
 	return false;
 }
 
 bool config_read_line(struct config_ctx *ctx, const char *input)
 {
 	size_t len, cleaned_len = 0;
-	char *line, *comment;
+	char *line;
+	const char *comment;
 	bool ret = true;
 
 	/* This is what strchrnul is for, but that isn't portable. */
@@ -650,9 +673,13 @@ bool config_read_line(struct config_ctx *ctx, const char *input)
 		cleaned_len = clean_special_handshake_line(input, len, line);
 	} else {
 		for (size_t i = 0; i < len; ++i) {
-			if (!char_is_space(input[i])) {
-				line[cleaned_len++] = input[i];
+			/* Match the normalized field name before stripping value whitespace. */
+			if (input[i] == '=' && (!strcasecmp(line, "RelayPath") || !strcasecmp(line, "RelayKey"))) {
+				cleaned_len = clean_special_handshake_line(input, len, line);
+				break;
 			}
+			if (!char_is_space(input[i]))
+				line[cleaned_len++] = input[i];
 		}
 	}
 
@@ -980,6 +1007,17 @@ struct wgdevice *config_read_cmd(const char *argv[], int argc)
 			if (!parse_keyfile(peer->preshared_key, argv[1]))
 				goto error;
 			peer->flags |= WGPEER_HAS_PRESHARED_KEY;
+			argv += 2;
+			argc -= 2;
+		} else if (!strcmp(argv[0], "relay-key") && argc >= 2 && peer) {
+			if (!parse_keyfile(peer->relay_key, argv[1]))
+				goto error;
+			peer->flags |= WGPEER_HAS_RELAY_KEY;
+			argv += 2;
+			argc -= 2;
+		} else if (!strcmp(argv[0], "relay-path") && argc >= 2 && peer) {
+			if (!parse_relay_path(peer, !strcasecmp(argv[1], "off") ? "" : argv[1]))
+				goto error;
 			argv += 2;
 			argc -= 2;
 		} else if (!strcmp(argv[0], "advanced-security") && argc >= 2 && peer) {
