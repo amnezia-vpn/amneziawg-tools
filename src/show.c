@@ -92,6 +92,16 @@ static const char *masked_key(const uint8_t masked_key[static WG_KEY_LEN])
 	return "(hidden)";
 }
 
+static const char *relay_path(const struct wgpeer *peer)
+{
+	static char hex[WG_RELAY_PATH_HEX_SIZE];
+
+	if (!(peer->flags & WGPEER_HAS_RELAY_PATH))
+		return "(none)";
+	relay_path_to_hex(hex, peer);
+	return hex;
+}
+
 static char *ip(const struct wgallowedip *ip)
 {
 	static char buf[INET6_ADDRSTRLEN + 1];
@@ -195,7 +205,7 @@ static char *bytes(uint64_t b)
 static const char *COMMAND_NAME;
 static void show_usage(void)
 {
-	fprintf(stderr, "Usage: %s %s { <interface> | all | interfaces } [public-key | private-key | listen-port | fwmark | peers | preshared-keys | endpoints | allowed-ips | latest-handshakes | transfer | persistent-keepalive | dump | jc | jmin | jmax | s1 | s2 | s3 | s4 | h1 | h2 | h3 | h4 | i1 | i2 | i3 | i4 | i5 | header-protection-key | content-padding-addition | rekey-after-time | rekey-timeout | reject-after-time | keepalive-timeout | max_handshake_attempts | random-trailers | disable-cookies]\n", PROG_NAME, COMMAND_NAME);
+	fprintf(stderr, "Usage: %s %s { <interface> | all | interfaces } [public-key | private-key | listen-port | fwmark | peers | preshared-keys | relay-keys | relay-paths | endpoints | allowed-ips | latest-handshakes | transfer | persistent-keepalive | dump | jc | jmin | jmax | s1 | s2 | s3 | s4 | h1 | h2 | h3 | h4 | i1 | i2 | i3 | i4 | i5 | header-protection-key | content-padding-addition | rekey-after-time | rekey-timeout | reject-after-time | keepalive-timeout | max_handshake_attempts | random-trailers | disable-cookies]\n", PROG_NAME, COMMAND_NAME);
 }
 
 static void pretty_print(struct wgdevice *device)
@@ -272,6 +282,12 @@ static void pretty_print(struct wgdevice *device)
 		terminal_printf(TERMINAL_FG_YELLOW TERMINAL_BOLD "peer" TERMINAL_RESET ": " TERMINAL_FG_YELLOW "%s" TERMINAL_RESET "\n", key(peer->public_key));
 		if (peer->flags & WGPEER_HAS_PRESHARED_KEY)
 			terminal_printf("  " TERMINAL_BOLD "preshared key" TERMINAL_RESET ": %s\n", masked_key(peer->preshared_key));
+		if (peer->flags & WGPEER_HAS_RELAY_KEY)
+			terminal_printf("  " TERMINAL_BOLD "relay key" TERMINAL_RESET ": %s\n", masked_key(peer->relay_key));
+		if (peer->flags & WGPEER_HAS_RELAY_PATH)
+			terminal_printf("  " TERMINAL_BOLD "relay path" TERMINAL_RESET ": %s\n", relay_path(peer));
+		if (!!(peer->flags & WGPEER_HAS_RELAY_KEY) != !!(peer->flags & WGPEER_HAS_RELAY_PATH))
+			terminal_printf("  " TERMINAL_BOLD "relay" TERMINAL_RESET ": inactive (incomplete configuration)\n");
 		if (peer->endpoint.addr.sa_family == AF_INET || peer->endpoint.addr.sa_family == AF_INET6)
 			terminal_printf("  " TERMINAL_BOLD "endpoint" TERMINAL_RESET ": %s\n", endpoint(&peer->endpoint.addr));
 		terminal_printf("  " TERMINAL_BOLD "allowed ips" TERMINAL_RESET ": ");
@@ -523,12 +539,17 @@ static bool ugly_print(struct wgdevice *device, const char *param, bool with_int
 			else
 				printf("%s\toff\n", key(peer->public_key));
 		}
-	} else if (!strcmp(param, "preshared-keys")) {
+	} else if (!strcmp(param, "preshared-keys") || !strcmp(param, "relay-keys") || !strcmp(param, "relay-paths")) {
 		for_each_wgpeer(device, peer) {
 			if (with_interface)
 				printf("%s\t", device->name);
 			printf("%s\t", key(peer->public_key));
-			printf("%s\n", maybe_key(peer->preshared_key, peer->flags & WGPEER_HAS_PRESHARED_KEY));
+			if (!strcmp(param, "relay-paths"))
+				printf("%s\n", relay_path(peer));
+			else if (!strcmp(param, "relay-keys"))
+				printf("%s\n", maybe_key(peer->relay_key, peer->flags & WGPEER_HAS_RELAY_KEY));
+			else
+				printf("%s\n", maybe_key(peer->preshared_key, peer->flags & WGPEER_HAS_PRESHARED_KEY));
 		}
 	} else if (!strcmp(param, "peers")) {
 		for_each_wgpeer(device, peer) {

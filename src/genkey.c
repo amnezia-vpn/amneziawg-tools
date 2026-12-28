@@ -72,6 +72,11 @@ static inline bool __attribute__((__warn_unused_result__)) get_random_bytes(uint
 }
 #endif
 
+bool key_generate(uint8_t key[static WG_KEY_LEN])
+{
+	return get_random_bytes(key, WG_KEY_LEN);
+}
+
 int genkey_main(int argc, const char *argv[])
 {
 	uint8_t key[WG_KEY_LEN];
@@ -86,7 +91,7 @@ int genkey_main(int argc, const char *argv[])
 	if (!fstat(STDOUT_FILENO, &stat) && S_ISREG(stat.st_mode) && stat.st_mode & S_IRWXO)
 		fputs("Warning: writing to world accessible file.\nConsider setting the umask to 077 and trying again.\n", stderr);
 
-	if (!get_random_bytes(key, WG_KEY_LEN)) {
+	if (!key_generate(key)) {
 		perror("getrandom");
 		return 1;
 	}

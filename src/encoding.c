@@ -71,26 +71,23 @@ bool key_from_base64(uint8_t key[static WG_KEY_LEN], const char *base64)
 	return 1 & ((ret - 1) >> 8);
 }
 
-void key_to_hex(char hex[static WG_KEY_LEN_HEX], const uint8_t key[static WG_KEY_LEN])
+static void bytes_to_hex(char *hex, const uint8_t *key, size_t len)
 {
 	unsigned int i;
 
-	for (i = 0; i < WG_KEY_LEN; ++i) {
+	for (i = 0; i < len; ++i) {
 		hex[i * 2] = 87U + (key[i] >> 4) + ((((key[i] >> 4) - 10U) >> 8) & ~38U);
 		hex[i * 2 + 1] = 87U + (key[i] & 0xf) + ((((key[i] & 0xf) - 10U) >> 8) & ~38U);
 	}
 	hex[i * 2] = '\0';
 }
 
-bool key_from_hex(uint8_t key[static WG_KEY_LEN], const char *hex)
+static bool bytes_from_hex(uint8_t *key, const char *hex, size_t hex_len)
 {
 	uint8_t c, c_acc, c_alpha0, c_alpha, c_num0, c_num, c_val;
 	volatile uint8_t ret = 0;
 
-	if (strlen(hex) != WG_KEY_LEN_HEX - 1)
-		return false;
-
-	for (unsigned int i = 0; i < WG_KEY_LEN_HEX - 1; i += 2) {
+	for (unsigned int i = 0; i < hex_len; i += 2) {
 		c = (uint8_t)hex[i];
 		c_num = c ^ 48U;
 		c_num0 = (c_num - 10U) >> 8;
@@ -111,6 +108,33 @@ bool key_from_hex(uint8_t key[static WG_KEY_LEN], const char *hex)
 	}
 
 	return 1 & ((ret - 1) >> 8);
+}
+
+void key_to_hex(char hex[static WG_KEY_LEN_HEX], const uint8_t key[static WG_KEY_LEN])
+{
+	bytes_to_hex(hex, key, WG_KEY_LEN);
+}
+
+bool key_from_hex(uint8_t key[static WG_KEY_LEN], const char *hex)
+{
+	return strlen(hex) == WG_KEY_LEN_HEX - 1 && bytes_from_hex(key, hex, WG_KEY_LEN_HEX - 1);
+}
+
+void relay_path_to_hex(char hex[static WG_RELAY_PATH_HEX_SIZE], const struct wgpeer *peer)
+{
+	bytes_to_hex(hex, peer->relay_path, peer->relay_path_len);
+}
+
+bool relay_path_from_hex(struct wgpeer *peer, const char *hex)
+{
+	size_t len = strlen(hex);
+	uint8_t path[WG_RELAY_PATH_MAX] = { 0 };
+
+	if (len % 2 || len > 2 * sizeof(path) || !bytes_from_hex(path, hex, len))
+		return false;
+	memcpy(peer->relay_path, path, sizeof(path));
+	peer->relay_path_len = len / 2;
+	return true;
 }
 
 bool key_is_zero(const uint8_t key[static WG_KEY_LEN])

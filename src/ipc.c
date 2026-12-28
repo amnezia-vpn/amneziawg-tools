@@ -91,6 +91,15 @@ int ipc_set_device(struct wgdevice *dev)
 #ifdef IPC_SUPPORTS_KERNEL_INTERFACE
 	if (userspace_has_wireguard_interface(dev->name))
 		return userspace_set_device(dev);
+#if !defined(__linux__)
+	struct wgpeer *peer;
+	for_each_wgpeer(dev, peer) {
+		if (peer->flags & (WGPEER_HAS_RELAY_KEY | WGPEER_HAS_RELAY_PATH)) {
+			errno = EOPNOTSUPP;
+			return -errno;
+		}
+	}
+#endif
 	return kernel_set_device(dev);
 #else
 	return userspace_set_device(dev);

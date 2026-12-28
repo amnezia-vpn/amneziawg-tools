@@ -22,6 +22,10 @@
 #include <net/if_wg.h>
 #endif
 
+#ifndef WG_RELAY_PATH_MAX
+#define WG_RELAY_PATH_MAX 64
+#endif
+
 #ifndef WG_KEY_LEN
 #define WG_KEY_LEN 32
 #endif
@@ -48,7 +52,9 @@ enum {
 	WGPEER_HAS_PUBLIC_KEY = 1U << 2,
 	WGPEER_HAS_PRESHARED_KEY = 1U << 3,
 	WGPEER_HAS_PERSISTENT_KEEPALIVE_INTERVAL = 1U << 4,
-	WGPEER_HAS_AWG = 1U << 5
+	WGPEER_HAS_AWG = 1U << 5,
+	WGPEER_HAS_RELAY_KEY = 1U << 6,
+	WGPEER_HAS_RELAY_PATH = 1U << 7
 };
 
 struct wgpeer {
@@ -56,6 +62,9 @@ struct wgpeer {
 
 	uint8_t public_key[WG_KEY_LEN];
 	uint8_t preshared_key[WG_KEY_LEN];
+	uint8_t relay_key[WG_KEY_LEN];
+	uint8_t relay_path[WG_RELAY_PATH_MAX];
+	uint8_t relay_path_len;
 
 	union {
 		struct sockaddr addr;

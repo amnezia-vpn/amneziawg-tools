@@ -3,6 +3,7 @@
  * Copyright (C) 2015-2020 Jason A. Donenfeld <Jason@zx2c4.com>. All Rights Reserved.
  */
 
+#include <errno.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,23 +15,23 @@
 #include "subcommands.h"
 
 struct pubkey_origin {
-	uint8_t *pubkey;
+	struct wgpeer *peer;
 	bool from_file;
 };
 
 static int pubkey_cmp(const void *first, const void *second)
 {
 	const struct pubkey_origin *a = first, *b = second;
-	int ret = memcmp(a->pubkey, b->pubkey, WG_KEY_LEN);
+	int ret = memcmp(a->peer->public_key, b->peer->public_key, WG_KEY_LEN);
 	if (ret)
 		return ret;
 	return a->from_file - b->from_file;
 }
 
-static bool sync_conf(struct wgdevice *file)
+static bool prepare_peers(struct wgdevice *file, bool sync)
 {
-	struct wgdevice *runtime;
-	struct wgpeer *peer;
+	struct wgdevice *runtime = NULL;
+	struct wgpeer *peer, *runtime_peers = NULL;
 	struct pubkey_origin *pubkeys;
 	size_t peer_count = 0, i = 0;
 
@@ -40,20 +41,17 @@ static bool sync_conf(struct wgdevice *file)
 	for_each_wgpeer(file, peer)
 		++peer_count;
 
-	if (ipc_get_device(&runtime, file->name) != 0) {
-		perror("Unable to retrieve current interface configuration");
-		return false;
+	if (sync) {
+		if (ipc_get_device(&runtime, file->name) != 0) {
+			perror("Unable to retrieve current interface configuration");
+			return false;
+		}
+		runtime_peers = runtime->first_peer;
+		if (runtime_peers)
+			file->flags &= ~WGDEVICE_REPLACE_PEERS;
+		for_each_wgpeer(runtime, peer)
+			++peer_count;
 	}
-
-	if (!runtime->first_peer) {
-		free_wgdevice(runtime);
-		return true;
-	}
-
-	file->flags &= ~WGDEVICE_REPLACE_PEERS;
-
-	for_each_wgpeer(runtime, peer)
-		++peer_count;
 
 	pubkeys = calloc(peer_count, sizeof(*pubkeys));
 	if (!pubkeys) {
@@ -63,21 +61,28 @@ static bool sync_conf(struct wgdevice *file)
 	}
 
 	for_each_wgpeer(file, peer) {
-		pubkeys[i].pubkey = peer->public_key;
+		pubkeys[i].peer = peer;
 		pubkeys[i].from_file = true;
 		++i;
 	}
-	for_each_wgpeer(runtime, peer) {
-		pubkeys[i].pubkey = peer->public_key;
+	for (peer = runtime_peers; peer; peer = peer->next_peer) {
+		pubkeys[i].peer = peer;
 		pubkeys[i].from_file = false;
 		++i;
 	}
 	qsort(pubkeys, peer_count, sizeof(*pubkeys), pubkey_cmp);
 
 	for (i = 0; i < peer_count; ++i) {
-		if (pubkeys[i].from_file)
+		if (pubkeys[i].from_file) {
+			if (i && !pubkey_cmp(&pubkeys[i - 1], &pubkeys[i])) {
+				fprintf(stderr, "Duplicate peer public key\n");
+				free_wgdevice(runtime);
+				free(pubkeys);
+				return false;
+			}
 			continue;
-		if (i == peer_count - 1 || !pubkeys[i + 1].from_file || memcmp(pubkeys[i].pubkey, pubkeys[i + 1].pubkey, WG_KEY_LEN)) {
+		}
+		if (i == peer_count - 1 || !pubkeys[i + 1].from_file || memcmp(pubkeys[i].peer->public_key, pubkeys[i + 1].peer->public_key, WG_KEY_LEN)) {
 			peer = calloc(1, sizeof(struct wgpeer));
 			if (!peer) {
 				free_wgdevice(runtime);
@@ -86,11 +91,16 @@ static bool sync_conf(struct wgdevice *file)
 				return false;
 			}
 			peer->flags = WGPEER_REMOVE_ME;
-			memcpy(peer->public_key, pubkeys[i].pubkey, WG_KEY_LEN);
+			memcpy(peer->public_key, pubkeys[i].peer->public_key, WG_KEY_LEN);
 			peer->next_peer = file->first_peer;
 			file->first_peer = peer;
 			if (!file->last_peer)
 				file->last_peer = peer;
+		} else {
+			/* Omitted relay fields are zero-initialized. Send a clear only
+			 * for a field that the running peer actually has. */
+			pubkeys[i + 1].peer->flags |= pubkeys[i].peer->flags &
+				(WGPEER_HAS_RELAY_KEY | WGPEER_HAS_RELAY_PATH);
 		}
 	}
 	free_wgdevice(runtime);
@@ -135,12 +145,15 @@ int setconf_main(int argc, const char *argv[])
 	strncpy(device->name, argv[1], IFNAMSIZ - 1);
 	device->name[IFNAMSIZ - 1] = '\0';
 
-	if (!strcmp(argv[0], "syncconf")) {
-		if (!sync_conf(device))
-			goto cleanup;
-	}
+	if (strcmp(argv[0], "addconf") && !prepare_peers(device, !strcmp(argv[0], "syncconf")))
+		goto cleanup;
 
 	if (ipc_set_device(device) != 0) {
+#ifdef __ANDROID__
+		/* awg-quick forwards this status to the Android kernel backend. */
+		if (errno == EOPNOTSUPP)
+			ret = EOPNOTSUPP;
+#endif
 		perror("Unable to modify interface");
 		goto cleanup;
 	}

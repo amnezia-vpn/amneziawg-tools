@@ -26,9 +26,9 @@
 #include "ipc-uapi-unix.h"
 #endif
 
-static int userspace_set_device(struct wgdevice *dev)
+static int userspace_apply_device(struct wgdevice *dev, bool update_only)
 {
-	char hex[WG_KEY_LEN_HEX], ip[INET6_ADDRSTRLEN], host[4096 + 1], service[512 + 1];
+	char hex[WG_RELAY_PATH_HEX_SIZE], ip[INET6_ADDRSTRLEN], host[4096 + 1], service[512 + 1];
 	struct wgpeer *peer;
 	struct wgallowedip *allowedip;
 	FILE *f;
@@ -109,10 +109,8 @@ static int userspace_set_device(struct wgdevice *dev)
 	for_each_wgpeer(dev, peer) {
 		key_to_hex(hex, peer->public_key);
 		fprintf(f, "public_key=%s\n", hex);
-		if (peer->flags & WGPEER_HAS_AWG) {
-			ret = -EINVAL;
-			goto out;
-		}
+		if (update_only)
+			fprintf(f, "update_only=true\n");
 		if (peer->flags & WGPEER_REMOVE_ME) {
 			fprintf(f, "remove=true\n");
 			continue;
@@ -120,6 +118,14 @@ static int userspace_set_device(struct wgdevice *dev)
 		if (peer->flags & WGPEER_HAS_PRESHARED_KEY) {
 			key_to_hex(hex, peer->preshared_key);
 			fprintf(f, "preshared_key=%s\n", hex);
+		}
+		if (peer->flags & WGPEER_HAS_RELAY_KEY) {
+			key_to_hex(hex, peer->relay_key);
+			fprintf(f, "relay_key=%s\n", hex);
+		}
+		if (peer->flags & WGPEER_HAS_RELAY_PATH) {
+			relay_path_to_hex(hex, peer);
+			fprintf(f, "relay_path=%s\n", hex);
 		}
 		if (peer->endpoint.addr.sa_family == AF_INET || peer->endpoint.addr.sa_family == AF_INET6) {
 			addr_len = 0;
@@ -339,6 +345,16 @@ static int userspace_get_device(struct wgdevice **out, const char *iface)
 				break;
 			if (!key_is_zero(peer->preshared_key))
 				peer->flags |= WGPEER_HAS_PRESHARED_KEY;
+		} else if (peer && !strcmp(key, "relay_key")) {
+			if (!key_from_hex(peer->relay_key, value))
+				break;
+			if (!key_is_zero(peer->relay_key))
+				peer->flags |= WGPEER_HAS_RELAY_KEY;
+		} else if (peer && !strcmp(key, "relay_path")) {
+			if (!relay_path_from_hex(peer, value))
+				break;
+			if (peer->relay_path_len)
+				peer->flags |= WGPEER_HAS_RELAY_PATH;
 		} else if (peer && !strcmp(key, "endpoint")) {
 			char *begin, *end;
 			struct addrinfo *resolved;
@@ -430,3 +446,42 @@ err:
 
 }
 #undef NUM
+
+static int userspace_set_device(struct wgdevice *dev)
+{
+	struct wgpeer *peer;
+	bool relay = false;
+
+	for_each_wgpeer(dev, peer) {
+		if (peer->flags & WGPEER_HAS_AWG) {
+			errno = EINVAL;
+			return -errno;
+		}
+		if (peer->flags & (WGPEER_HAS_RELAY_KEY | WGPEER_HAS_RELAY_PATH))
+			relay = true;
+	}
+	if (relay) {
+		/* Check support before replace_peers. A fresh random key makes
+		 * update_only select a dummy peer even if the interface changes
+		 * identity. Never reuse an interface key that could become a peer.
+		 */
+		struct wgpeer dummy = { .flags = WGPEER_HAS_RELAY_KEY | WGPEER_HAS_RELAY_PATH };
+		struct wgdevice probe = { .first_peer = &dummy };
+		int ret;
+
+		if (!key_generate(dummy.public_key)) {
+			errno = EIO;
+			return -errno;
+		}
+		memcpy(probe.name, dev->name, sizeof(probe.name));
+		ret = userspace_apply_device(&probe, true);
+		if (ret == -EINVAL) {
+			fprintf(stderr, "RelayKey and RelayPath require a newer version of amneziawg-go\n");
+			errno = EOPNOTSUPP;
+			return -errno;
+		}
+		if (ret)
+			return ret;
+	}
+	return userspace_apply_device(dev, false);
+}

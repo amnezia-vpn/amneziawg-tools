@@ -108,6 +108,16 @@ int showconf_main(int argc, const char *argv[])
 			key_to_base64(base64, peer->preshared_key);
 			printf("PresharedKey = %s\n", base64);
 		}
+		if (peer->flags & WGPEER_HAS_RELAY_KEY) {
+			key_to_base64(base64, peer->relay_key);
+			printf("RelayKey = %s\n", base64);
+		}
+		if (peer->flags & WGPEER_HAS_RELAY_PATH) {
+			char path[WG_RELAY_PATH_HEX_SIZE];
+
+			relay_path_to_hex(path, peer);
+			printf("RelayPath = %s\n", path);
+		}
 		if (peer->flags & WGPEER_HAS_AWG) {
 			printf("AdvancedSecurity = %s\n", peer->awg ? "on" : "off");
 		}

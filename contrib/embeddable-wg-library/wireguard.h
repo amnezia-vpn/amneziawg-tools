@@ -13,6 +13,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#define WG_RELAY_PATH_MAX 64
+
 typedef uint8_t wg_key[32];
 typedef char wg_key_b64_string[((sizeof(wg_key) + 2) / 3) * 4 + 1];
 
@@ -37,7 +39,9 @@ enum wg_peer_flags {
 	WGPEER_REPLACE_ALLOWEDIPS = 1U << 1,
 	WGPEER_HAS_PUBLIC_KEY = 1U << 2,
 	WGPEER_HAS_PRESHARED_KEY = 1U << 3,
-	WGPEER_HAS_PERSISTENT_KEEPALIVE_INTERVAL = 1U << 4
+	WGPEER_HAS_PERSISTENT_KEEPALIVE_INTERVAL = 1U << 4,
+	WGPEER_HAS_RELAY_KEY = 1U << 5,
+	WGPEER_HAS_RELAY_PATH = 1U << 6
 };
 
 typedef union wg_endpoint {
@@ -60,6 +64,11 @@ typedef struct wg_peer {
 
 	struct wg_allowedip *first_allowedip, *last_allowedip;
 	struct wg_peer *next_peer;
+
+	wg_key relay_key;
+	uint8_t relay_path[WG_RELAY_PATH_MAX];
+	uint8_t relay_path_len;
+	uint16_t persistent_keepalive_interval_max; /* Zero for a fixed interval. */
 } wg_peer;
 
 enum wg_device_flags {

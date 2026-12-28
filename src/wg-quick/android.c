@@ -633,7 +633,9 @@ static void auto_su(int argc, char *argv[])
 
 static void add_if(const char *iface)
 {
-	if (is_awg_on)
+	const char *force_kernel = getenv("AWG_QUICK_FORCE_KERNEL");
+
+	if (is_awg_on && (!force_kernel || strcmp(force_kernel, "1")))
 		cmd("amneziawg-go %s", iface);
 	else
 		cmd("ip link add %s type amneziawg", iface);

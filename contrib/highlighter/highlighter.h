@@ -25,6 +25,9 @@ enum highlight_type {
 	HighlightSaveConfig,
 	HighlightCmd,
 #endif
+	HighlightRelayKey,
+	HighlightRelayPath,
+	HighlightRandomTrailers,
 	HighlightError,
 	HighlightEnd
 };

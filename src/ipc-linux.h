@@ -154,6 +154,21 @@ static int kernel_set_device(struct wgdevice *dev)
 	if (!nlg)
 		return -errno;
 
+	/* Reject unsupported fields before sending any part of a multipart update. */
+	for_each_wgpeer(dev, peer) {
+		if (!(peer->flags & (WGPEER_HAS_RELAY_KEY | WGPEER_HAS_RELAY_PATH)))
+			continue;
+		if (nlg->version < WG_GENL_VERSION_RELAY) {
+			fprintf(stderr, "RelayKey and RelayPath require an updated AmneziaWG kernel module\n");
+			ret = -EOPNOTSUPP;
+			goto out;
+		}
+		if ((peer->flags & WGPEER_HAS_RELAY_PATH) && peer->relay_path_len > WG_RELAY_PATH_MAX) {
+			ret = -EINVAL;
+			goto out;
+		}
+	}
+
 again:
 	nlh = mnlg_msg_prepare(nlg, WG_CMD_SET_DEVICE, NLM_F_REQUEST | NLM_F_ACK);
 	mnl_attr_put_strz(nlh, WGDEVICE_A_IFNAME, dev->name);
@@ -267,6 +282,14 @@ again:
 				if (!mnl_attr_put_check(nlh, SOCKET_BUFFER_SIZE, WGPEER_A_PRESHARED_KEY, sizeof(peer->preshared_key), peer->preshared_key))
 					goto toobig_peers;
 			}
+			if ((peer->flags & WGPEER_HAS_RELAY_KEY) &&
+			    !mnl_attr_put_check(nlh, SOCKET_BUFFER_SIZE, WGPEER_A_RELAY_KEY,
+						sizeof(peer->relay_key), peer->relay_key))
+				goto toobig_peers;
+			if ((peer->flags & WGPEER_HAS_RELAY_PATH) &&
+			    !mnl_attr_put_check(nlh, SOCKET_BUFFER_SIZE, WGPEER_A_RELAY_PATH,
+						peer->relay_path_len, peer->relay_path))
+				goto toobig_peers;
 			if (peer->endpoint.addr.sa_family == AF_INET) {
 				if (!mnl_attr_put_check(nlh, SOCKET_BUFFER_SIZE, WGPEER_A_ENDPOINT, sizeof(peer->endpoint.addr4), &peer->endpoint.addr4))
 					goto toobig_peers;
@@ -275,15 +298,18 @@ again:
 					goto toobig_peers;
 			}
 			if (peer->flags & WGPEER_HAS_PERSISTENT_KEEPALIVE_INTERVAL) {
-				if (nlg->version < 3)
-					mnl_attr_put_u16(nlh, WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL, u16_range_lo(peer->persistent_keepalive_interval));
-				else
-					mnl_attr_put_u32(nlh, WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL, peer->persistent_keepalive_interval);
+				if (nlg->version < 3) {
+					if (!mnl_attr_put_u16_check(nlh, SOCKET_BUFFER_SIZE, WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL,
+								    u16_range_lo(peer->persistent_keepalive_interval)))
+						goto toobig_peers;
+				} else if (!mnl_attr_put_u32_check(nlh, SOCKET_BUFFER_SIZE, WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL,
+								   peer->persistent_keepalive_interval))
+					goto toobig_peers;
 			}
 		}
 		if (peer->flags & WGPEER_HAS_AWG) {
-			if (peer->awg)
-				mnl_attr_put_check(nlh, SOCKET_BUFFER_SIZE, WGPEER_A_AWG, 0, NULL);
+			if (peer->awg && !mnl_attr_put_check(nlh, SOCKET_BUFFER_SIZE, WGPEER_A_AWG, 0, NULL))
+				goto toobig_peers;
 			flags |= WGPEER_F_HAS_AWG;
 		}
 		if (flags) {
@@ -426,6 +452,25 @@ static int parse_peer(const struct nlattr *attr, void *data)
 				peer->flags |= WGPEER_HAS_PRESHARED_KEY;
 		}
 		break;
+	case WGPEER_A_RELAY_KEY:
+		if (mnl_attr_get_payload_len(attr) != sizeof(peer->relay_key)) {
+			errno = EPROTO;
+			return MNL_CB_ERROR;
+		}
+		memcpy(peer->relay_key, mnl_attr_get_payload(attr), sizeof(peer->relay_key));
+		if (!key_is_zero(peer->relay_key))
+			peer->flags |= WGPEER_HAS_RELAY_KEY;
+		break;
+	case WGPEER_A_RELAY_PATH:
+		if (mnl_attr_get_payload_len(attr) > sizeof(peer->relay_path)) {
+			errno = EPROTO;
+			return MNL_CB_ERROR;
+		}
+		peer->relay_path_len = mnl_attr_get_payload_len(attr);
+		memcpy(peer->relay_path, mnl_attr_get_payload(attr), peer->relay_path_len);
+		if (peer->relay_path_len)
+			peer->flags |= WGPEER_HAS_RELAY_PATH;
+		break;
 	case WGPEER_A_ENDPOINT: {
 		struct sockaddr *addr;
 
@@ -503,7 +548,7 @@ static int parse_peers(const struct nlattr *attr, void *data)
 		device->last_peer = new_peer;
 	}
 	ret = mnl_attr_parse_nested(attr, parse_peer, new_peer);
-	if (!ret)
+	if (ret != MNL_CB_OK)
 		return ret;
 	if (!(new_peer->flags & WGPEER_HAS_PUBLIC_KEY))
 		return MNL_CB_ERROR;
